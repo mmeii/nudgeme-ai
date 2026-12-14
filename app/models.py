@@ -31,6 +31,7 @@ class EventResponse(BaseModel):
     status: str
     updated_at: Optional[datetime] = None
     etag: Optional[str] = None
+    all_day: bool = False
 
 
 class IntentResult(BaseModel):

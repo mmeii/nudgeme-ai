@@ -56,15 +56,21 @@ class ReminderEngine:
         now = datetime.now(ZoneInfo(self.settings.timezone))
         for event in events:
             start = event.start_time
+            if event.all_day:
+                continue
             if start.tzinfo is None:
                 start = start.replace(tzinfo=ZoneInfo(event.timezone or self.settings.timezone))
+            # Each reminder has a window, so late or running events don't get stale messages
             reminders = [
-                ("2h", start - timedelta(hours=2), "⏰ Heads up! '{title}' starts in ~2 hours."),
-                ("10m", start - timedelta(minutes=10), "🚀 Almost go time! '{title}' kicks off in 10 minutes."),
+                ("2h", start - timedelta(hours=2), start - timedelta(minutes=10),
+                 "⏰ Heads up! '{title}' starts within 2 hours."),
+                ("10m", start - timedelta(minutes=10), start,
+                 "🚀 Almost go time! '{title}' starts within 10 minutes."),
             ]
             updated_key = (event.updated_at or event.start_time).isoformat()
-            for reminder_type, trigger_at, template in reminders:
-                if now >= trigger_at and not self.state_store.has_sent(event.id, reminder_type, updated_key):
+            for reminder_type, trigger_at, expires_at, template in reminders:
+                due = trigger_at <= now < expires_at
+                if due and not self.state_store.has_sent(event.id, reminder_type, updated_key):
                     body = template.format(title=event.summary)
                     try:
                         self.sms.send_message(body)

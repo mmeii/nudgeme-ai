@@ -1,9 +1,11 @@
 import json
 import logging
-from typing import Any, Dict
+from datetime import datetime
+from typing import Any, Dict, List, Optional, get_args
+from zoneinfo import ZoneInfo
 
 from .config import Settings
-from .models import IntentResult
+from .models import EventResponse, IntentResult
 
 try:
     from openai import OpenAI
@@ -17,14 +19,18 @@ SYSTEM_PROMPT = """You are Nudgeme, a text concierge for Google Calendar via SMS
 Personality: {personality}
 Read the user's message and respond ONLY with JSON that matches this schema:
 {
-  "intent": "create_event | reschedule_event | cancel_event | list_events",
-  "payload": {
-     # describe the fields needed for that intent.
-     # timestamps MUST be RFC3339 strings.
-  },
+  "intent": "create_event | reschedule_event | cancel_event | list_events | unknown",
+  "payload": {},
   "confidence": 0.0-1.0
 }
-If you are unsure, set intent to "unknown" and confidence <= 0.3.
+Payload fields by intent:
+- create_event: summary, start_time, end_time (assume one hour if no length is given)
+- reschedule_event: event_id, start_time, and end_time only if the user gives one
+- cancel_event: event_id
+- list_events: none
+Timestamps MUST be RFC3339 strings with a UTC offset.
+Take event_id only from the upcoming events provided. Never make one up.
+If you are unsure which event is meant, or what is being asked, set intent to "unknown".
 """
 
 
@@ -32,11 +38,12 @@ class LLMParser:
     def __init__(self, settings: Settings):
         self.settings = settings
         self._client = None
-        self.system_prompt = SYSTEM_PROMPT.format(personality=settings.personality_prompt)
+        # str.replace, because the JSON braces in the prompt break str.format
+        self.system_prompt = SYSTEM_PROMPT.replace("{personality}", settings.personality_prompt)
         if settings.openai_api_key and OpenAI:
             self._client = OpenAI(api_key=settings.openai_api_key)
 
-    def parse_intent(self, text: str) -> IntentResult:
+    def parse_intent(self, text: str, events: Optional[List[EventResponse]] = None) -> IntentResult:
         text = text.strip()
         if not text:
             return IntentResult(intent="unknown", payload={}, original_text=text, confidence=0.0)
@@ -47,20 +54,21 @@ class LLMParser:
                     model="gpt-4o-mini",
                     input=[
                         {"role": "system", "content": self.system_prompt},
+                        {"role": "system", "content": self._context(events or [])},
                         {"role": "user", "content": text},
                     ],
+                    text={"format": {"type": "json_object"}},
                 )
-                content = response.output[0].content[0].text  # type: ignore[attr-defined]
-                parsed: Dict[str, Any] = json.loads(content)
+                parsed: Dict[str, Any] = json.loads(response.output_text)
                 intent = parsed.get("intent", "unknown")
-                payload = parsed.get("payload", {})
-                confidence = float(parsed.get("confidence", 0.5))
+                if intent not in get_args(IntentResult.model_fields["intent"].annotation):
+                    intent = "unknown"
                 logger.debug("LLM intent parsed: %s", parsed)
                 return IntentResult(
-                    intent=intent if intent in IntentResult.model_fields["intent"].annotation.__args__ else "unknown",  # type: ignore[attr-defined]
-                    payload=payload,
+                    intent=intent,
+                    payload=parsed.get("payload") or {},
                     original_text=text,
-                    confidence=confidence,
+                    confidence=float(parsed.get("confidence", 0.5)),
                     raw_response=parsed,
                 )
             except Exception as exc:  # pragma: no cover
@@ -68,25 +76,22 @@ class LLMParser:
 
         return self._fallback_intent(text)
 
+    def _context(self, events: List[EventResponse]) -> str:
+        """Give the model the current time and the events it may refer to."""
+        now = datetime.now(ZoneInfo(self.settings.timezone))
+        lines = [f"Now: {now.isoformat(timespec='minutes')} ({self.settings.timezone})", "Upcoming events:"]
+        lines += [f"- event_id={e.id} start={e.start_time.isoformat()} title={e.summary}" for e in events]
+        return "\n".join(lines)
+
     def _fallback_intent(self, text: str) -> IntentResult:
+        """Without a model, only listing works: the other intents need times or event ids."""
         lowered = text.lower()
-        payload: Dict[str, Any] = {"text": text}
         intent = "unknown"
-        confidence = 0.35
+        confidence = 0.1
 
-        if any(keyword in lowered for keyword in ["add", "create", "schedule"]):
-            intent = "create_event"
-        elif any(keyword in lowered for keyword in ["move", "reschedule", "delay", "shift"]):
-            intent = "reschedule_event"
-        elif any(keyword in lowered for keyword in ["cancel", "delete", "remove"]):
-            intent = "cancel_event"
-        elif "what" in lowered and "schedule" in lowered or "list" in lowered:
+        if ("what" in lowered and ("schedule" in lowered or "today" in lowered)) or "list" in lowered:
             intent = "list_events"
-
-        if intent == "unknown":
-            confidence = 0.1
-        else:
             confidence = 0.5
 
         logger.debug("Heuristic intent=%s text=%s", intent, text)
-        return IntentResult(intent=intent, payload=payload, original_text=text, confidence=confidence)
+        return IntentResult(intent=intent, payload={}, original_text=text, confidence=confidence)

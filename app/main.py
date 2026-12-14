@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from typing import List
+from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
@@ -15,6 +16,7 @@ from .models import EventCreateRequest, EventResponse, EventUpdateRequest, Inten
 from .oauth import router as oauth_router
 from .reminder_engine import ReminderEngine
 from .reminder_state import ReminderStateStore
+from .security import is_from_twilio, require_api_key
 from .sms_service import SmsService
 from .token_store import TokenStore
 
@@ -53,7 +55,8 @@ app.include_router(oauth_router)
 
 @app.on_event("startup")
 async def startup_event():
-    container = get_container()
+    # Depends() is only resolved for requests, so pass the settings in here
+    container = get_container(get_settings())
     container.reminder_engine.start()
 
 
@@ -63,7 +66,7 @@ async def shutdown_event():
         _container.reminder_engine.stop()
 
 
-@app.get("/events/today", response_model=List[EventResponse])
+@app.get("/events/today", response_model=List[EventResponse], dependencies=[Depends(require_api_key)])
 def get_today_events(container: ServiceContainer = Depends(get_container)) -> List[EventResponse]:
     try:
         return container.calendar_client.list_events_today()
@@ -71,7 +74,7 @@ def get_today_events(container: ServiceContainer = Depends(get_container)) -> Li
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
-@app.post("/events", response_model=EventResponse)
+@app.post("/events", response_model=EventResponse, dependencies=[Depends(require_api_key)])
 def create_event(request: EventCreateRequest, container: ServiceContainer = Depends(get_container)) -> EventResponse:
     try:
         return container.calendar_client.create_event(request)
@@ -79,7 +82,7 @@ def create_event(request: EventCreateRequest, container: ServiceContainer = Depe
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
-@app.patch("/events/{event_id}", response_model=EventResponse)
+@app.patch("/events/{event_id}", response_model=EventResponse, dependencies=[Depends(require_api_key)])
 def update_event(event_id: str, request: EventUpdateRequest, container: ServiceContainer = Depends(get_container)) -> EventResponse:
     if not request.model_dump(exclude_none=True):
         raise HTTPException(status_code=400, detail="No fields supplied")
@@ -89,7 +92,7 @@ def update_event(event_id: str, request: EventUpdateRequest, container: ServiceC
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
-@app.delete("/events/{event_id}")
+@app.delete("/events/{event_id}", dependencies=[Depends(require_api_key)])
 def delete_event(event_id: str, container: ServiceContainer = Depends(get_container)) -> JSONResponse:
     try:
         container.calendar_client.delete_event(event_id)
@@ -101,11 +104,23 @@ def delete_event(event_id: str, container: ServiceContainer = Depends(get_contai
 @app.post("/twilio/webhook")
 async def twilio_webhook(request: Request, container: ServiceContainer = Depends(get_container)) -> Response:
     form = await request.form()
+    signature = request.headers.get("X-Twilio-Signature", "")
+    if not is_from_twilio(container.settings, request.url.path, form, signature):
+        raise HTTPException(status_code=403, detail="Invalid Twilio signature")
     from_number = form.get("From")
+    # Anyone can text the Twilio number, so only the owner may touch the calendar
+    if from_number != container.settings.user_phone_number:
+        logger.warning("Ignoring SMS from an unknown number")
+        return Response(content=str(MessagingResponse()), media_type="application/xml")
     inbound = form.get("Body", "").strip()
     logger.info("Incoming SMS from %s: %s", from_number, inbound)
 
-    intent = container.intent_parser.parse_intent(inbound)
+    try:
+        upcoming = container.calendar_client.list_upcoming(hours=24 * 14)
+    except CalendarError as exc:
+        logger.warning("Could not load upcoming events: %s", exc)
+        upcoming = []
+    intent = container.intent_parser.parse_intent(inbound, upcoming)
     logger.info("Parsed intent %s with confidence %.2f", intent.intent, intent.confidence)
 
     reply_text = handle_intent(intent, container)
@@ -118,6 +133,7 @@ async def twilio_webhook(request: Request, container: ServiceContainer = Depends
 
 
 def handle_intent(intent: IntentResult, container: ServiceContainer) -> str:
+    tz = container.settings.timezone
     try:
         if intent.intent == "list_events":
             events = container.calendar_client.list_events_today()
@@ -125,18 +141,18 @@ def handle_intent(intent: IntentResult, container: ServiceContainer) -> str:
                 return "📭 Nothing on the books today. Enjoy the free time!"
             lines = ["📅 Here's today:"]
             for event in events:
-                lines.append(format_event_line(event))
+                lines.append(format_event_line(event, tz))
             return "\n".join(lines)
 
         if intent.intent == "create_event":
             create_request = build_event_create(intent.payload)
             event = container.calendar_client.create_event(create_request)
-            return f"✨ Added '{event.summary}' at {format_local_time(event.start_time)}"
+            return f"✨ Added '{event.summary}' at {format_local_time(event.start_time, tz)}"
 
         if intent.intent == "reschedule_event":
             event_id, update_request = build_event_update(intent.payload)
             event = container.calendar_client.update_event(event_id, update_request)
-            return f"🔁 Rescheduled '{event.summary}' to {format_local_time(event.start_time)}"
+            return f"🔁 Rescheduled '{event.summary}' to {format_local_time(event.start_time, tz)}"
 
         if intent.intent == "cancel_event":
             event_id = intent.payload.get("event_id")
@@ -180,15 +196,16 @@ def build_event_update(payload: dict | None) -> tuple[str, EventUpdateRequest]:
     return event_id, EventUpdateRequest(**data)
 
 
-def format_event_line(event: EventResponse) -> str:
-    start = format_local_time(event.start_time)
-    end = format_local_time(event.end_time)
+def format_event_line(event: EventResponse, tz: str) -> str:
+    if event.all_day:
+        return f"• All day: {event.summary}"
+    start = format_local_time(event.start_time, tz)
+    end = format_local_time(event.end_time, tz)
     return f"• {start} - {end}: {event.summary}"
 
 
-def format_local_time(dt: datetime) -> str:
-    local = dt.astimezone()
-    return local.strftime("%I:%M %p").lstrip("0") or local.strftime("%H:%M")
+def format_local_time(dt: datetime, tz: str) -> str:
+    return dt.astimezone(ZoneInfo(tz)).strftime("%I:%M %p").lstrip("0")
 
 
 if __name__ == "__main__":

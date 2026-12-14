@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     twilio_from_number: str = Field(validation_alias="TWILIO_FROM_NUMBER")
     user_phone_number: str = Field(validation_alias="USER_PHONE_NUMBER")
 
+    # Access control
+    api_key: Optional[str] = Field(default=None, validation_alias="API_KEY")
+    public_base_url: str = Field(default="http://localhost:8000", validation_alias="PUBLIC_BASE_URL")
+
     # Optional LLM
     openai_api_key: Optional[str] = Field(default=None, validation_alias="OPENAI_API_KEY")
 

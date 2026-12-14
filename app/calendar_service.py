@@ -53,8 +53,13 @@ class GoogleCalendarClient:
         start = event.get("start", {})
         end = event.get("end", {})
         timezone_name = start.get("timeZone") or self.settings.timezone
-        start_dt = self._parse_rfc3339(start.get("dateTime"))
-        end_dt = self._parse_rfc3339(end.get("dateTime"))
+        # All-day events carry "date" instead of "dateTime"
+        all_day = "date" in start
+        start_dt = self._parse_rfc3339(start.get("dateTime") or start.get("date"))
+        end_dt = self._parse_rfc3339(end.get("dateTime") or end.get("date"))
+        if all_day:
+            tz = ZoneInfo(self.settings.timezone)
+            start_dt, end_dt = start_dt.replace(tzinfo=tz), end_dt.replace(tzinfo=tz)
         updated = event.get("updated") or event.get("created")
         updated_dt = self._parse_rfc3339(updated) if updated else None
         return EventResponse(
@@ -67,6 +72,7 @@ class GoogleCalendarClient:
             status=event.get("status", "confirmed"),
             updated_at=updated_dt,
             etag=event.get("etag"),
+            all_day=all_day,
         )
 
     @staticmethod
@@ -128,16 +134,25 @@ class GoogleCalendarClient:
     def update_event(self, event_id: str, payload: EventUpdateRequest) -> EventResponse:
         service = self._get_service()
         body = {}
+        start_time, end_time = payload.start_time, payload.end_time
+        if start_time is not None and end_time is None:
+            # Keep the event's length, or a later start could land after the old end
+            try:
+                current = self._normalize_event(
+                    service.events().get(calendarId=self.settings.google_calendar_id, eventId=event_id).execute()
+                )
+            except HttpError as exc:
+                logger.exception("Failed to load event: %s", exc)
+                raise CalendarError(str(exc)) from exc
+            end_time = start_time + (current.end_time - current.start_time)
         if payload.summary is not None:
             body["summary"] = payload.summary
         if payload.description is not None:
             body["description"] = payload.description
-        if payload.start_time is not None:
-            body.setdefault("start", {})["dateTime"] = payload.start_time.isoformat()
-            body["start"].setdefault("timeZone", self.settings.timezone)
-        if payload.end_time is not None:
-            body.setdefault("end", {})["dateTime"] = payload.end_time.isoformat()
-            body["end"].setdefault("timeZone", self.settings.timezone)
+        if start_time is not None:
+            body["start"] = {"dateTime": start_time.isoformat(), "timeZone": self.settings.timezone}
+        if end_time is not None:
+            body["end"] = {"dateTime": end_time.isoformat(), "timeZone": self.settings.timezone}
         try:
             event = (
                 service.events()
