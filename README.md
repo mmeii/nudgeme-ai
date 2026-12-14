@@ -56,6 +56,13 @@ scripts/
    - In Twilio’s console, set the Messaging webhook to `https://<ngrok-id>.ngrok.io/twilio/webhook`.
 6. Text your Twilio number with commands like “What’s on my schedule?” or “Move my dentist appointment to 3pm.”
 
+## Tests
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+Tests use fake credentials and mock Google Calendar, so they need no accounts.
+
 ## API reference
 | Endpoint | Method | Description |
 | --- | --- | --- |

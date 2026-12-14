@@ -12,6 +12,7 @@ from .token_store import TokenStore
 
 router = APIRouter(prefix="/oauth/google", tags=["oauth"])
 
+# OAuth state -> PKCE code verifier, which the callback needs to redeem the code.
 _state_cache: Dict[str, str] = {}
 
 
@@ -38,7 +39,7 @@ def start_oauth(settings: Settings = Depends(get_settings)) -> Dict[str, str]:
         include_granted_scopes="true",
         prompt="consent",
     )
-    _state_cache[state] = returned_state
+    _state_cache[returned_state] = flow.code_verifier
     return {"authorization_url": authorization_url, "state": returned_state}
 
 
@@ -48,10 +49,11 @@ def oauth_callback(
     state: str = Query(...),
     settings: Settings = Depends(get_settings),
 ) -> Dict[str, str]:
-    cached = _state_cache.pop(state, None)
-    if not cached:
+    code_verifier = _state_cache.pop(state, None)
+    if not code_verifier:
         raise HTTPException(status_code=400, detail="Unknown or expired state parameter")
     flow = _build_flow(settings, state=state)
+    flow.code_verifier = code_verifier
     flow.fetch_token(code=code)
     credentials = flow.credentials
     token_store = TokenStore(settings.google_token_path)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import List
 
@@ -38,29 +39,27 @@ class ServiceContainer:
         )
 
 
-def get_container(settings: Settings = Depends(get_settings)) -> ServiceContainer:
+def get_container() -> ServiceContainer:
     global _container
     if _container is None:
-        _container = ServiceContainer(settings)
+        _container = ServiceContainer(get_settings())
     return _container
 
 
 _container: ServiceContainer | None = None
 
-app = FastAPI(title="Nudgeme AI", version="0.1.0")
-app.include_router(oauth_router)
-
-
-@app.on_event("startup")
-async def startup_event():
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     container = get_container()
     container.reminder_engine.start()
+    try:
+        yield
+    finally:
+        container.reminder_engine.stop()
 
 
-@app.on_event("shutdown")
-async def shutdown_event():
-    if _container:
-        _container.reminder_engine.stop()
+app = FastAPI(title="Nudgeme AI", version="0.1.0", lifespan=lifespan)
+app.include_router(oauth_router)
 
 
 @app.get("/events/today", response_model=List[EventResponse])

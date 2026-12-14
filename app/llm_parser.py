@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from typing import Any, Dict
 
 from .config import Settings
@@ -16,16 +17,25 @@ logger = logging.getLogger(__name__)
 SYSTEM_PROMPT = """You are Nudgeme, a text concierge for Google Calendar via SMS.
 Personality: {personality}
 Read the user's message and respond ONLY with JSON that matches this schema:
-{
+{{
   "intent": "create_event | reschedule_event | cancel_event | list_events",
-  "payload": {
+  "payload": {{
      # describe the fields needed for that intent.
      # timestamps MUST be RFC3339 strings.
-  },
+  }},
   "confidence": 0.0-1.0
-}
+}}
 If you are unsure, set intent to "unknown" and confidence <= 0.3.
 """
+
+
+INTENT_PATTERNS = (
+    ("reschedule_event", r"\b(move|reschedule|delay|shift)\b"),
+    ("cancel_event", r"\b(cancel|delete|remove)\b"),
+    ("create_event", r"\b(add|create)\b"),
+    ("list_events", r"^(what|show|list)\b|\b(my|today['’]s) schedule\b"),
+    ("create_event", r"\bschedule\b"),
+)
 
 
 class LLMParser:
@@ -72,16 +82,12 @@ class LLMParser:
         lowered = text.lower()
         payload: Dict[str, Any] = {"text": text}
         intent = "unknown"
-        confidence = 0.35
 
-        if any(keyword in lowered for keyword in ["add", "create", "schedule"]):
-            intent = "create_event"
-        elif any(keyword in lowered for keyword in ["move", "reschedule", "delay", "shift"]):
-            intent = "reschedule_event"
-        elif any(keyword in lowered for keyword in ["cancel", "delete", "remove"]):
-            intent = "cancel_event"
-        elif "what" in lowered and "schedule" in lowered or "list" in lowered:
-            intent = "list_events"
+        # Order matters: the first match wins. Whole words only, so "reschedule" isn't read as "schedule".
+        for candidate, pattern in INTENT_PATTERNS:
+            if re.search(pattern, lowered):
+                intent = candidate
+                break
 
         if intent == "unknown":
             confidence = 0.1
